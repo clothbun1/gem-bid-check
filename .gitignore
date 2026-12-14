@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.dev.vars
+worker/.dev.vars
+.wrangler/
+.env
+.env.local
+frontend/.env.local
+*.log
