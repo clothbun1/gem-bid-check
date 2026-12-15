@@ -65,4 +65,11 @@ export interface AnalysisResult {
   eligibility_checks: EligibilityCheck[];
   mandatory_documents: MandatoryDocument[];
   atc_red_flags: AtcRedFlag[];
+  credits_remaining?: number;
+}
+
+export interface UserCreditsInfo {
+  uid: string;
+  email: string;
+  credits: number;
 }

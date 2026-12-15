@@ -1,9 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { FileSearch, Scale } from 'lucide-react';
-import { analyzeTenderPdf } from './api';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { Coins, FileSearch, LogOut, Scale } from 'lucide-react';
+import { ApiError, analyzeTenderPdf, fetchMe } from './api';
 import { CompanyProfileForm } from './components/CompanyProfileForm';
 import { PdfUploadPanel } from './components/PdfUploadPanel';
 import { ResultsDashboard } from './components/ResultsDashboard';
+import { UpgradeModal } from './components/UpgradeModal';
+import {
+  auth,
+  isFirebaseConfigured,
+  signInWithGoogle,
+  signOutUser,
+} from './firebase';
 import {
   DEFAULT_COMPANY_PROFILE,
   loadChecklistState,
@@ -12,6 +20,29 @@ import {
   saveCompanyProfile,
 } from './storage';
 import type { AnalysisResult, CompanyProfile } from './types';
+
+function GoogleIcon() {
+  return (
+    <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+      />
+    </svg>
+  );
+}
 
 export const App: React.FC = () => {
   const [profile, setProfile] = useState<CompanyProfile>(() => loadCompanyProfile());
@@ -23,6 +54,44 @@ export const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [checkedDocs, setCheckedDocs] = useState<Record<number, boolean>>({});
+
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(() => !isFirebaseConfigured);
+  const [credits, setCredits] = useState<number | null>(null);
+  const [creditsLoading, setCreditsLoading] = useState(false);
+  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+
+  useEffect(() => {
+    if (!auth) {
+      setAuthReady(true);
+      return;
+    }
+
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+
+      if (!user) {
+        setCredits(null);
+        return;
+      }
+
+      setCreditsLoading(true);
+      try {
+        const idToken = await user.getIdToken();
+        const me = await fetchMe(idToken);
+        setCredits(me.credits);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to load account credits.';
+        setError(message);
+      } finally {
+        setCreditsLoading(false);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
 
   useEffect(() => {
     if (!isAnalyzing) {
@@ -54,17 +123,55 @@ export const App: React.FC = () => {
     return analysis.bid_summary.bid_number?.trim() || file?.name || 'latest-bid';
   };
 
+  const handleSignIn = async () => {
+    setError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      setError(message);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setError(null);
+    setShowUpgradeModal(false);
+    await signOutUser();
+  };
+
   const handleAnalyze = async () => {
+    if (!firebaseUser) {
+      setError('Please sign in with Google before running an eligibility check.');
+      return;
+    }
     if (!selectedFile || isAnalyzing) return;
+
+    if (credits !== null && credits <= 0) {
+      setShowUpgradeModal(true);
+      return;
+    }
+
     setError(null);
     setIsAnalyzing(true);
 
     try {
-      const analysis = await analyzeTenderPdf(selectedFile, profile, atcFile);
+      const idToken = await firebaseUser.getIdToken();
+      const analysis = await analyzeTenderPdf(selectedFile, profile, idToken, atcFile);
       setResult(analysis);
+      if (typeof analysis.credits_remaining === 'number') {
+        setCredits(analysis.credits_remaining);
+      }
       const key = getChecklistKey(analysis, selectedFile);
       setCheckedDocs(loadChecklistState(key));
     } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.status === 402 || err.code === 'INSUFFICIENT_CREDITS')
+      ) {
+        setCredits(0);
+        setShowUpgradeModal(true);
+        return;
+      }
       const message =
         err instanceof Error ? err.message : 'Unable to analyze the tender PDF.';
       setError(message);
@@ -81,11 +188,22 @@ export const App: React.FC = () => {
     saveChecklistState(key, next);
   };
 
+  const creditBadgeClasses =
+    credits === null
+      ? 'bg-slate-100 text-slate-600 ring-slate-200'
+      : credits <= 0
+        ? 'bg-rose-50 text-rose-700 ring-rose-200'
+        : credits === 1
+          ? 'bg-amber-50 text-amber-800 ring-amber-200'
+          : 'bg-emerald-50 text-emerald-800 ring-emerald-200';
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
+      <UpgradeModal isOpen={showUpgradeModal} onClose={() => setShowUpgradeModal(false)} />
+
       {/* Compact Utility Header */}
       <header className="no-print border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3.5 sm:px-6">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-900 text-white shadow-xs">
               <Scale className="h-4.5 w-4.5" />
@@ -96,7 +214,7 @@ export const App: React.FC = () => {
                   GeM Bid Check
                 </h1>
                 <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 ring-1 ring-slate-200">
-                  Phase 1
+                  Indian Tender Auditor
                 </span>
               </div>
               <p className="text-xs text-slate-500">
@@ -105,17 +223,68 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          <div className="hidden text-right text-xs text-slate-500 sm:block">
-            <span className="font-medium text-slate-700">{profile.entityType}</span>
-            <span className="mx-1.5">·</span>
-            <span className="tabular-nums">₹{profile.averageTurnoverLakhs}L Turnover</span>
-            <span className="mx-1.5">·</span>
-            <span className="tabular-nums">{profile.pastExperienceYears}y Exp</span>
+          <div className="flex items-center gap-3">
+            {!authReady ? (
+              <span className="text-xs text-slate-400">Checking session...</span>
+            ) : firebaseUser ? (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 tabular-nums ${creditBadgeClasses}`}
+                >
+                  <Coins className="h-3.5 w-3.5" />
+                  {creditsLoading
+                    ? 'Loading credits...'
+                    : credits !== null
+                      ? `${credits} ${credits === 1 ? 'credit' : 'credits'} left`
+                      : 'Credits unavailable'}
+                </span>
+
+                <span className="hidden text-xs font-medium text-slate-600 sm:inline">
+                  {firebaseUser.email}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 hover:text-slate-900"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSignIn}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-xs transition hover:bg-slate-50"
+              >
+                <GoogleIcon />
+                <span>Sign in with Google</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        {firebaseUser && credits === 0 && (
+          <div className="no-print mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            <div>
+              <strong className="font-semibold">
+                Free Trial Complete — Upgrade Coming Soon:
+              </strong>{' '}
+              You have used your 2 free tender eligibility checks.
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowUpgradeModal(true)}
+              className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 transition hover:bg-amber-100/60"
+            >
+              Details
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left Column: Company Profile + Upload */}
           <aside className="no-print space-y-5 lg:col-span-4">
@@ -128,6 +297,9 @@ export const App: React.FC = () => {
               isAnalyzing={isAnalyzing}
               elapsedSeconds={elapsedSeconds}
               error={error}
+              isSignedIn={Boolean(firebaseUser)}
+              onSignIn={handleSignIn}
+              credits={credits}
             />
             <CompanyProfileForm
               profile={profile}
@@ -156,10 +328,9 @@ export const App: React.FC = () => {
                   No Tender Analyzed Yet
                 </h2>
                 <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
-                  Verify your Company Profile on the left, drop a GeM Bid PDF (up to 20 MB), and
-                  click <strong>Run Eligibility Check</strong> to extract GO/NO-GO verdict,
-                  turnover/experience checks, MSE EMD rules, mandatory documents, and ATC red
-                  flags.
+                  Sign in with Google for 2 free tender checks, verify your Company Profile on
+                  the left, drop a GeM Bid PDF (up to 20 MB), and click{' '}
+                  <strong>Run Eligibility Check</strong>.
                 </p>
               </div>
             )}

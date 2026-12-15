@@ -17,6 +17,9 @@ interface PdfUploadPanelProps {
   isAnalyzing: boolean;
   elapsedSeconds: number;
   error: string | null;
+  isSignedIn: boolean;
+  onSignIn: () => void;
+  credits: number | null;
 }
 
 const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB combined limit
@@ -51,6 +54,9 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
   isAnalyzing,
   elapsedSeconds,
   error,
+  isSignedIn,
+  onSignIn,
+  credits,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const atcInputRef = useRef<HTMLInputElement | null>(null);
@@ -245,6 +251,25 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
           )}
         </div>
 
+        {!isSignedIn && (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950">
+            <span>Sign in with Google to get 2 free tender checks.</span>
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="shrink-0 rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-slate-800"
+            >
+              Sign in
+            </button>
+          </div>
+        )}
+
+        {isSignedIn && credits === 0 && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
+            <strong>Free Trial Complete — Upgrade Coming Soon.</strong> You have 0 credits left.
+          </div>
+        )}
+
         {activeError && (
           <div className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-900">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
@@ -255,13 +280,18 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
         <button
           type="button"
           disabled={!selectedFile || isAnalyzing}
-          onClick={onAnalyze}
+          onClick={isSignedIn ? onAnalyze : onSignIn}
           className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
         >
           {isAnalyzing ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>Auditing GeM Tender ({elapsedSeconds}s)...</span>
+            </>
+          ) : !isSignedIn ? (
+            <>
+              <Sparkles className="h-4 w-4" />
+              <span>Sign in with Google to Run Check</span>
             </>
           ) : (
             <>

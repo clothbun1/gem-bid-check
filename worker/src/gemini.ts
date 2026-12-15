@@ -1,6 +1,6 @@
 import type { AnalysisResult, CompanyProfile } from './types';
 
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 const SYSTEM_INSTRUCTION = `You are an expert Indian Government e-Marketplace (GeM) Tender Compliance Auditor. Your job is to audit the attached GeM Bid PDF (and an optional separate Buyer Added ATC PDF, if provided) against a Company Profile JSON and output a strict, verifiable Go/No-Go eligibility report.
 
@@ -181,7 +181,7 @@ Company Profile:
 ${JSON.stringify(companyProfileJson, null, 2)}`;
 }
 
-interface GeminiGenerateResponse {
+export interface GeminiGenerateResponse {
   candidates?: Array<{
     content?: {
       parts?: Array<{ text?: string }>;
@@ -195,15 +195,12 @@ interface GeminiGenerateResponse {
   };
 }
 
-export async function analyzePdfWithGemini(params: {
-  apiKey: string;
-  model: string;
+export function buildGeminiPayload(params: {
   pdfBase64: string;
   atcPdfBase64?: string;
   profile: CompanyProfile;
-}): Promise<AnalysisResult> {
-  const { apiKey, model, pdfBase64, atcPdfBase64, profile } = params;
-  const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
+}): Record<string, unknown> {
+  const { pdfBase64, atcPdfBase64, profile } = params;
 
   const userParts: Array<
     { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -235,7 +232,7 @@ export async function analyzePdfWithGemini(params: {
     text: buildUserPrompt(profile),
   });
 
-  const geminiPayload = {
+  return {
     systemInstruction: {
       parts: [{ text: SYSTEM_INSTRUCTION }],
     },
@@ -251,23 +248,9 @@ export async function analyzePdfWithGemini(params: {
       responseSchema: RESPONSE_SCHEMA,
     },
   };
+}
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify(geminiPayload),
-  });
-
-  const payload = (await response.json()) as GeminiGenerateResponse;
-
-  if (!response.ok) {
-    const errMsg = payload?.error?.message || `Gemini API returned HTTP ${response.status}`;
-    throw new Error(errMsg);
-  }
-
+export function parseGeminiAnalysisResponse(payload: GeminiGenerateResponse): AnalysisResult {
   const candidate = payload.candidates?.[0];
   const rawText = candidate?.content?.parts?.[0]?.text;
 
