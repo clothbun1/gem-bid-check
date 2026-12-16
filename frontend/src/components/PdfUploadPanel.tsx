@@ -266,7 +266,8 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
 
         {isSignedIn && credits === 0 && (
           <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
-            <strong>Free Trial Complete — Upgrade Coming Soon.</strong> You have 0 credits left.
+            <strong>0 credits left.</strong> Click <em>Run Eligibility Check</em> or{' '}
+            <strong>+ Buy Credits</strong> to top up via UPI/Card.
           </div>
         )}
 

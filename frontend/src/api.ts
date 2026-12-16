@@ -1,4 +1,11 @@
-import type { AnalysisResult, CompanyProfile, UserCreditsInfo } from './types';
+import type {
+  AnalysisResult,
+  CompanyProfile,
+  CreateOrderResponse,
+  CreditPackId,
+  UserCreditsInfo,
+  VerifyPaymentResponse,
+} from './types';
 
 const API_BASE_URL = (
   (import.meta.env.VITE_API_URL as string | undefined) || 'http://localhost:8787'
@@ -73,4 +80,40 @@ export async function analyzeTenderPdf(
   });
 
   return parseJsonOrThrow<AnalysisResult>(response);
+}
+
+export async function createPaymentOrder(
+  packId: CreditPackId,
+  idToken: string
+): Promise<CreateOrderResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/payments/create-order`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ pack_id: packId }),
+  });
+
+  return parseJsonOrThrow<CreateOrderResponse>(response);
+}
+
+export async function verifyPayment(
+  payload: {
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  },
+  idToken: string
+): Promise<VerifyPaymentResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/payments/verify`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  return parseJsonOrThrow<VerifyPaymentResponse>(response);
 }

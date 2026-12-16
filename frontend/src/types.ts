@@ -73,3 +73,18 @@ export interface UserCreditsInfo {
   email: string;
   credits: number;
 }
+
+export type CreditPackId = 'starter_10' | 'pro_30';
+
+export interface CreateOrderResponse {
+  order_id: string;
+  amount: number;
+  currency: string;
+  key_id: string;
+  pack_label: string;
+}
+
+export interface VerifyPaymentResponse {
+  success: boolean;
+  credits: number;
+}

@@ -1,11 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { Coins, FileSearch, LogOut, Scale } from 'lucide-react';
+import {
+  CheckCircle2,
+  Coins,
+  FileSearch,
+  LogOut,
+  Plus,
+  Scale,
+  X,
+} from 'lucide-react';
 import { ApiError, analyzeTenderPdf, fetchMe } from './api';
+import { BuyCreditsModal } from './components/BuyCreditsModal';
 import { CompanyProfileForm } from './components/CompanyProfileForm';
 import { PdfUploadPanel } from './components/PdfUploadPanel';
 import { ResultsDashboard } from './components/ResultsDashboard';
-import { UpgradeModal } from './components/UpgradeModal';
 import {
   auth,
   isFirebaseConfigured,
@@ -20,6 +28,7 @@ import {
   saveCompanyProfile,
 } from './storage';
 import type { AnalysisResult, CompanyProfile } from './types';
+import { trimGemPdf, type TrimGemPdfResult } from './utils/trimGemPdf';
 
 function GoogleIcon() {
   return (
@@ -53,13 +62,16 @@ export const App: React.FC = () => {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [trimInfo, setTrimInfo] = useState<Omit<TrimGemPdfResult, 'file'> | null>(null);
   const [checkedDocs, setCheckedDocs] = useState<Record<number, boolean>>({});
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(() => !isFirebaseConfigured);
   const [credits, setCredits] = useState<number | null>(null);
   const [creditsLoading, setCreditsLoading] = useState(false);
-  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+  const [showBuyCreditsModal, setShowBuyCreditsModal] = useState(false);
+  const [modalDepletedReason, setModalDepletedReason] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (!auth) {
@@ -104,6 +116,12 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [isAnalyzing]);
 
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timeout = window.setTimeout(() => setToastMessage(null), 5000);
+    return () => window.clearTimeout(timeout);
+  }, [toastMessage]);
+
   const handleProfileChange = (updated: CompanyProfile) => {
     setProfile(updated);
     saveCompanyProfile(updated);
@@ -135,8 +153,13 @@ export const App: React.FC = () => {
 
   const handleSignOut = async () => {
     setError(null);
-    setShowUpgradeModal(false);
+    setShowBuyCreditsModal(false);
     await signOutUser();
+  };
+
+  const openBuyCredits = (depleted = false) => {
+    setModalDepletedReason(depleted);
+    setShowBuyCreditsModal(true);
   };
 
   const handleAnalyze = async () => {
@@ -147,7 +170,7 @@ export const App: React.FC = () => {
     if (!selectedFile || isAnalyzing) return;
 
     if (credits !== null && credits <= 0) {
-      setShowUpgradeModal(true);
+      openBuyCredits(true);
       return;
     }
 
@@ -155,9 +178,15 @@ export const App: React.FC = () => {
     setIsAnalyzing(true);
 
     try {
+      const trimmedResult = await trimGemPdf(selectedFile);
       const idToken = await firebaseUser.getIdToken();
-      const analysis = await analyzeTenderPdf(selectedFile, profile, idToken, atcFile);
+      const analysis = await analyzeTenderPdf(trimmedResult.file, profile, idToken, atcFile);
       setResult(analysis);
+      setTrimInfo({
+        wasTrimmed: trimmedResult.wasTrimmed,
+        originalPageCount: trimmedResult.originalPageCount,
+        uploadedPageCount: trimmedResult.uploadedPageCount,
+      });
       if (typeof analysis.credits_remaining === 'number') {
         setCredits(analysis.credits_remaining);
       }
@@ -169,7 +198,7 @@ export const App: React.FC = () => {
         (err.status === 402 || err.code === 'INSUFFICIENT_CREDITS')
       ) {
         setCredits(0);
-        setShowUpgradeModal(true);
+        openBuyCredits(true);
         return;
       }
       const message =
@@ -199,7 +228,39 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      <UpgradeModal isOpen={showUpgradeModal} onClose={() => setShowUpgradeModal(false)} />
+      {firebaseUser && (
+        <BuyCreditsModal
+          isOpen={showBuyCreditsModal}
+          onClose={() => setShowBuyCreditsModal(false)}
+          userEmail={firebaseUser.email || ''}
+          getIdToken={() => firebaseUser.getIdToken()}
+          depletedReason={modalDepletedReason}
+          onCreditsUpdated={(newCredits, packLabel) => {
+            setCredits(newCredits);
+            setError(null);
+            setToastMessage(
+              `Payment verified! Added ${packLabel}. You now have ${newCredits} ${
+                newCredits === 1 ? 'credit' : 'credits'
+              }.`
+            );
+          }}
+        />
+      )}
+
+      {toastMessage && (
+        <div className="no-print fixed right-4 bottom-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950 shadow-lg">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <span className="flex-1">{toastMessage}</span>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            className="rounded p-0.5 text-emerald-700 hover:bg-emerald-100"
+            aria-label="Dismiss notification"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Compact Utility Header */}
       <header className="no-print border-b border-slate-200 bg-white">
@@ -227,7 +288,7 @@ export const App: React.FC = () => {
             {!authReady ? (
               <span className="text-xs text-slate-400">Checking session...</span>
             ) : firebaseUser ? (
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 tabular-nums ${creditBadgeClasses}`}
                 >
@@ -239,7 +300,16 @@ export const App: React.FC = () => {
                       : 'Credits unavailable'}
                 </span>
 
-                <span className="hidden text-xs font-medium text-slate-600 sm:inline">
+                <button
+                  type="button"
+                  onClick={() => openBuyCredits(false)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Buy Credits</span>
+                </button>
+
+                <span className="hidden pl-1 text-xs font-medium text-slate-600 md:inline">
                   {firebaseUser.email}
                 </span>
 
@@ -270,17 +340,15 @@ export const App: React.FC = () => {
         {firebaseUser && credits === 0 && (
           <div className="no-print mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
             <div>
-              <strong className="font-semibold">
-                Free Trial Complete — Upgrade Coming Soon:
-              </strong>{' '}
-              You have used your 2 free tender eligibility checks.
+              <strong className="font-semibold">No credits remaining:</strong> Top up with a
+              pack (starting at ₹199 for 10 tender checks) to keep auditing GeM bids.
             </div>
             <button
               type="button"
-              onClick={() => setShowUpgradeModal(true)}
-              className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 transition hover:bg-amber-100/60"
+              onClick={() => openBuyCredits(true)}
+              className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800"
             >
-              Details
+              + Buy Credits
             </button>
           </div>
         )}
@@ -316,6 +384,7 @@ export const App: React.FC = () => {
                 result={result}
                 profile={profile}
                 fileName={selectedFile?.name ?? null}
+                trimInfo={trimInfo}
                 checkedDocs={checkedDocs}
                 onToggleDoc={handleToggleDoc}
               />

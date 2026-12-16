@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   FileWarning,
+  Info,
   Printer,
   ShieldAlert,
   ShieldCheck,
@@ -19,10 +20,17 @@ import type {
   Verdict,
 } from '../types';
 
+export interface TrimInfo {
+  wasTrimmed: boolean;
+  originalPageCount: number;
+  uploadedPageCount: number;
+}
+
 interface ResultsDashboardProps {
   result: AnalysisResult;
   profile: CompanyProfile;
   fileName: string | null;
+  trimInfo?: TrimInfo | null;
   checkedDocs: Record<number, boolean>;
   onToggleDoc: (index: number) => void;
 }
@@ -115,6 +123,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
   result,
   profile,
   fileName,
+  trimInfo,
   checkedDocs,
   onToggleDoc,
 }) => {
@@ -183,6 +192,18 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Subtle Banner when Large PDF was Trimmed */}
+      {trimInfo?.wasTrimmed && (
+        <div className="print-avoid-break flex items-start gap-2.5 rounded-xl border border-sky-200 bg-sky-50/80 px-4 py-3 text-xs text-sky-950">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
+          <span>
+            Trimmed {trimInfo.originalPageCount} pages to {trimInfo.uploadedPageCount} key pages
+            (first 10 + last 15) for faster analysis. Page numbers below refer to the trimmed
+            document.
+          </span>
+        </div>
+      )}
 
       {/* 1. Top Verdict Banner & Bid Summary */}
       <section
