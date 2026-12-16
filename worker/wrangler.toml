@@ -7,6 +7,6 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 # FIREBASE_PROJECT_ID = "your-firebase-project-id"
 
 [[d1_databases]]
-binding = "gem_bid_db"
+binding = "DB"
 database_name = "gem-bid-db"
 database_id = "a3aba824-78c6-45a5-a4fe-400c873305d3"

@@ -12,6 +12,38 @@ export interface Env {
   ALLOWED_ORIGIN?: string;
   FIREBASE_PROJECT_ID: string;
   DB: D1Database;
+  RAZORPAY_KEY_ID: string;
+  RAZORPAY_KEY_SECRET: string;
+  RAZORPAY_WEBHOOK_SECRET: string;
+}
+
+type CreditPackId = 'starter_10' | 'pro_30';
+
+interface CreditPack {
+  credits: number;
+  amount_paise: number;
+  label: string;
+}
+
+const CREDIT_PACKS: Record<CreditPackId, CreditPack> = {
+  starter_10: { credits: 10, amount_paise: 19900, label: '10 Tender Checks' },
+  pro_30: { credits: 30, amount_paise: 49900, label: '30 Tender Checks' },
+};
+
+interface PaymentRow {
+  order_id: string;
+  uid: string;
+  credits_added: number;
+  status: string;
+}
+
+interface RazorpayOrderResponse {
+  id: string;
+  amount: number;
+  currency: string;
+  error?: {
+    description?: string;
+  };
 }
 
 export interface AuthenticatedUser {
@@ -58,8 +90,8 @@ const VALID_ENTITY_TYPES: ReadonlySet<EntityType> = new Set([
 ]);
 
 const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
-const FALLBACK_MODELS = ['gemini-3.6-flash', 'gemini-3.1-flash-lite'] as const;
-const RETRY_DELAYS_MS = [1000, 2000] as const;
+const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const;
+const FALLBACK_DELAY_MS = 1000;
 
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
@@ -274,6 +306,76 @@ async function ensureUserRecord(
   return row;
 }
 
+function hexToBytes(hex: string): Uint8Array | null {
+  const normalized = hex.trim().toLowerCase();
+  if (!/^[0-9a-f]+$/.test(normalized) || normalized.length % 2 !== 0) {
+    return null;
+  }
+  const bytes = new Uint8Array(normalized.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+export async function verifyHmacSha256(
+  payload: string,
+  secret: string,
+  signatureHex: string
+): Promise<boolean> {
+  if (!secret || !signatureHex) return false;
+  const sigBytes = hexToBytes(signatureHex);
+  if (!sigBytes || sigBytes.length !== 32) return false;
+
+  try {
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    return await crypto.subtle.verify('HMAC', key, sigBytes, encoder.encode(payload));
+  } catch {
+    return false;
+  }
+}
+
+async function fulfillOrder(
+  env: Env,
+  orderId: string,
+  paymentId: string
+): Promise<boolean> {
+  const updateResult = await env.DB.prepare(
+    "UPDATE payments SET status = 'paid', payment_id = ? WHERE order_id = ? AND status != 'paid'"
+  )
+    .bind(paymentId, orderId)
+    .run();
+
+  if (updateResult.meta?.changes !== 1) {
+    return false;
+  }
+
+  const paymentRow = await env.DB.prepare(
+    'SELECT order_id, uid, credits_added, status FROM payments WHERE order_id = ?'
+  )
+    .bind(orderId)
+    .first<PaymentRow>();
+
+  if (!paymentRow) {
+    return false;
+  }
+
+  await env.DB.prepare(
+    'UPDATE users SET credits = credits + ? WHERE uid = ?'
+  )
+    .bind(paymentRow.credits_added, paymentRow.uid)
+    .run();
+
+  return true;
+}
+
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   // Chunk size MUST be divisible by 3 so only the final chunk can produce '=' padding.
@@ -347,6 +449,78 @@ async function parseGeminiErrorMessage(response: Response): Promise<string> {
   }
 }
 
+async function readGeminiSseStream(response: Response): Promise<AnalysisResult> {
+  if (!response.body) {
+    throw new Error('Gemini API returned an empty response stream.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+  let lastFinishReason = '';
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+
+    const jsonStr = line.slice(5).trim();
+    if (!jsonStr || jsonStr === '[DONE]') return;
+
+    let chunk: GeminiGenerateResponse;
+    try {
+      chunk = JSON.parse(jsonStr) as GeminiGenerateResponse;
+    } catch {
+      return;
+    }
+
+    if (chunk.error?.message) {
+      throw new Error(chunk.error.message);
+    }
+
+    const candidate = chunk.candidates?.[0];
+    if (candidate?.finishReason) {
+      lastFinishReason = candidate.finishReason;
+    }
+
+    const text = candidate?.content?.parts?.[0]?.text;
+    if (typeof text === 'string') {
+      fullText += text;
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const line of buffer.split(/\r?\n/)) {
+      processLine(line);
+    }
+  }
+
+  if (!fullText.trim()) {
+    const reason = lastFinishReason ? ` (finishReason: ${lastFinishReason})` : '';
+    throw new Error(`Gemini API returned an empty response${reason}.`);
+  }
+
+  try {
+    return JSON.parse(fullText) as AnalysisResult;
+  } catch {
+    throw new Error('Gemini API returned invalid JSON output.');
+  }
+}
+
 async function callGeminiWithFallback(
   env: Env,
   geminiPayload: Record<string, unknown>
@@ -354,43 +528,39 @@ async function callGeminiWithFallback(
   const models = buildModelChain(env);
   const serializedPayload = JSON.stringify(geminiPayload);
 
-  for (const model of models) {
-    const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
 
-    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': env.GEMINI_API_KEY,
-        },
-        body: serializedPayload,
-      });
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': env.GEMINI_API_KEY,
+      },
+      body: serializedPayload,
+    });
 
-      if (response.ok) {
-        const payload = (await response.json()) as GeminiGenerateResponse;
-        return parseGeminiAnalysisResponse(payload);
-      }
-
-      if (response.status === 503 || response.status === 429) {
-        if (attempt < RETRY_DELAYS_MS.length) {
-          await sleep(RETRY_DELAYS_MS[attempt]);
-          continue;
-        }
-        // Exhausted retries for this model; move to the next fallback model.
-        break;
-      }
-
-      // Non-retryable error (e.g., 400, 401, 403): fail immediately without fallback.
-      const errMsg = await parseGeminiErrorMessage(response);
-      const clientStatus =
-        response.status >= 400 && response.status < 500 ? response.status : 502;
-      throw new HttpRequestError(errMsg, clientStatus);
+    if (response.ok) {
+      return await readGeminiSseStream(response);
     }
+
+    if (response.status === 503 || response.status === 429) {
+      if (i < models.length - 1) {
+        await sleep(FALLBACK_DELAY_MS);
+      }
+      continue;
+    }
+
+    // Non-503/429 error: fail immediately without trying further fallback models.
+    const errMsg = await parseGeminiErrorMessage(response);
+    const clientStatus =
+      response.status >= 400 && response.status < 500 ? response.status : 502;
+    throw new HttpRequestError(errMsg, clientStatus);
   }
 
   throw new HttpRequestError(
-    'Gemini models are temporarily busy. Please try again in 30 seconds.',
+    'AI service is temporarily experiencing high demand. Please try again in a minute.',
     503
   );
 }
@@ -544,6 +714,269 @@ export default {
         const message = err instanceof Error ? err.message : 'Unauthorized';
         return jsonResponse({ error: message }, status, headers);
       }
+    }
+
+    if (url.pathname === '/api/payments/create-order') {
+      if (request.method !== 'POST') {
+        return jsonResponse(
+          { error: 'Method Not Allowed. Use POST /api/payments/create-order.' },
+          405,
+          headers
+        );
+      }
+      if (!env.DB) {
+        return jsonResponse(
+          { error: 'Server misconfiguration: D1 database binding DB is not configured.' },
+          500,
+          headers
+        );
+      }
+      if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
+        return jsonResponse(
+          { error: 'Server misconfiguration: Razorpay credentials are not configured.' },
+          500,
+          headers
+        );
+      }
+
+      let authUser: AuthenticatedUser;
+      try {
+        authUser = await verifyFirebaseToken(request, env);
+        await ensureUserRecord(env.DB, authUser);
+      } catch (err) {
+        const status = err instanceof HttpRequestError ? err.status : 401;
+        const message = err instanceof Error ? err.message : 'Unauthorized';
+        return jsonResponse({ error: message }, status, headers);
+      }
+
+      let packId: string;
+      try {
+        const body = (await request.json()) as { pack_id?: unknown };
+        if (typeof body?.pack_id !== 'string' || !(body.pack_id in CREDIT_PACKS)) {
+          return jsonResponse({ error: 'Invalid pack_id selected.' }, 400, headers);
+        }
+        packId = body.pack_id;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON request body.' }, 400, headers);
+      }
+
+      const pack = CREDIT_PACKS[packId as CreditPackId];
+
+      try {
+        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`)}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount: pack.amount_paise,
+            currency: 'INR',
+            receipt: `gem_${Date.now()}`,
+            notes: {
+              uid: authUser.uid,
+              pack_id: packId,
+            },
+          }),
+        });
+
+        const orderData = (await rzpRes.json()) as RazorpayOrderResponse;
+        if (!rzpRes.ok || !orderData?.id) {
+          const msg =
+            orderData?.error?.description ||
+            `Razorpay order creation failed (HTTP ${rzpRes.status}).`;
+          return jsonResponse({ error: msg }, 502, headers);
+        }
+
+        await env.DB.prepare(
+          "INSERT INTO payments (order_id, uid, pack_id, amount_paise, credits_added, status) VALUES (?, ?, ?, ?, ?, 'created')"
+        )
+          .bind(orderData.id, authUser.uid, packId, pack.amount_paise, pack.credits)
+          .run();
+
+        return jsonResponse(
+          {
+            order_id: orderData.id,
+            amount: pack.amount_paise,
+            currency: 'INR',
+            key_id: env.RAZORPAY_KEY_ID,
+            pack_label: pack.label,
+          },
+          200,
+          headers
+        );
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to create Razorpay order.';
+        return jsonResponse({ error: message }, 502, headers);
+      }
+    }
+
+    if (url.pathname === '/api/payments/verify') {
+      if (request.method !== 'POST') {
+        return jsonResponse(
+          { error: 'Method Not Allowed. Use POST /api/payments/verify.' },
+          405,
+          headers
+        );
+      }
+      if (!env.DB) {
+        return jsonResponse(
+          { error: 'Server misconfiguration: D1 database binding DB is not configured.' },
+          500,
+          headers
+        );
+      }
+      if (!env.RAZORPAY_KEY_SECRET) {
+        return jsonResponse(
+          { error: 'Server misconfiguration: RAZORPAY_KEY_SECRET is not set.' },
+          500,
+          headers
+        );
+      }
+
+      let authUser: AuthenticatedUser;
+      try {
+        authUser = await verifyFirebaseToken(request, env);
+      } catch (err) {
+        const status = err instanceof HttpRequestError ? err.status : 401;
+        const message = err instanceof Error ? err.message : 'Unauthorized';
+        return jsonResponse({ error: message }, status, headers);
+      }
+
+      let orderId: string;
+      let paymentId: string;
+      let signature: string;
+      try {
+        const body = (await request.json()) as {
+          razorpay_order_id?: unknown;
+          razorpay_payment_id?: unknown;
+          razorpay_signature?: unknown;
+        };
+        if (
+          typeof body?.razorpay_order_id !== 'string' ||
+          typeof body?.razorpay_payment_id !== 'string' ||
+          typeof body?.razorpay_signature !== 'string' ||
+          !body.razorpay_order_id.trim() ||
+          !body.razorpay_payment_id.trim() ||
+          !body.razorpay_signature.trim()
+        ) {
+          return jsonResponse(
+            { error: 'Missing Razorpay payment verification fields.' },
+            400,
+            headers
+          );
+        }
+        orderId = body.razorpay_order_id.trim();
+        paymentId = body.razorpay_payment_id.trim();
+        signature = body.razorpay_signature.trim();
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON request body.' }, 400, headers);
+      }
+
+      const validSignature = await verifyHmacSha256(
+        `${orderId}|${paymentId}`,
+        env.RAZORPAY_KEY_SECRET,
+        signature
+      );
+      if (!validSignature) {
+        return jsonResponse({ error: 'Invalid Razorpay payment signature.' }, 400, headers);
+      }
+
+      const existingOrder = await env.DB.prepare(
+        'SELECT order_id, uid, credits_added, status FROM payments WHERE order_id = ?'
+      )
+        .bind(orderId)
+        .first<PaymentRow>();
+
+      if (!existingOrder) {
+        return jsonResponse({ error: 'Payment order not found.' }, 404, headers);
+      }
+      if (existingOrder.uid !== authUser.uid) {
+        return jsonResponse(
+          { error: 'Payment order does not belong to the signed-in user.' },
+          403,
+          headers
+        );
+      }
+
+      await fulfillOrder(env, orderId, paymentId);
+
+      const updatedUser = await env.DB.prepare('SELECT credits FROM users WHERE uid = ?')
+        .bind(authUser.uid)
+        .first<{ credits: number }>();
+
+      return jsonResponse(
+        {
+          success: true,
+          credits: updatedUser?.credits ?? 0,
+        },
+        200,
+        headers
+      );
+    }
+
+    if (url.pathname === '/api/payments/webhook') {
+      if (request.method !== 'POST') {
+        return jsonResponse(
+          { error: 'Method Not Allowed. Use POST /api/payments/webhook.' },
+          405,
+          headers
+        );
+      }
+      if (!env.DB) {
+        return jsonResponse(
+          { error: 'Server misconfiguration: D1 database binding DB is not configured.' },
+          500,
+          headers
+        );
+      }
+      if (!env.RAZORPAY_WEBHOOK_SECRET) {
+        return jsonResponse(
+          { error: 'Server misconfiguration: RAZORPAY_WEBHOOK_SECRET is not set.' },
+          500,
+          headers
+        );
+      }
+
+      const rawBody = await request.text();
+      const signature = request.headers.get('X-Razorpay-Signature') || '';
+      const validWebhook = await verifyHmacSha256(
+        rawBody,
+        env.RAZORPAY_WEBHOOK_SECRET,
+        signature
+      );
+
+      if (!validWebhook) {
+        return jsonResponse({ error: 'Invalid Razorpay webhook signature.' }, 400, headers);
+      }
+
+      try {
+        const parsed = JSON.parse(rawBody) as {
+          event?: string;
+          payload?: {
+            payment?: {
+              entity?: {
+                id?: string;
+                order_id?: string;
+              };
+            };
+          };
+        };
+
+        if (parsed.event === 'payment.captured' || parsed.event === 'order.paid') {
+          const paymentEntity = parsed.payload?.payment?.entity;
+          const orderId = paymentEntity?.order_id;
+          const paymentId = paymentEntity?.id;
+          if (typeof orderId === 'string' && typeof paymentId === 'string') {
+            await fulfillOrder(env, orderId, paymentId);
+          }
+        }
+      } catch {
+        return jsonResponse({ error: 'Invalid webhook JSON payload.' }, 400, headers);
+      }
+
+      return jsonResponse({ received: true }, 200, headers);
     }
 
     if (url.pathname !== '/api/analyze') {

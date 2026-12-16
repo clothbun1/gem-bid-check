@@ -12,3 +12,14 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   verdict TEXT,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS payments (
+  order_id TEXT PRIMARY KEY,
+  payment_id TEXT UNIQUE,
+  uid TEXT NOT NULL,
+  pack_id TEXT NOT NULL,
+  amount_paise INTEGER NOT NULL,
+  credits_added INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'created',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
