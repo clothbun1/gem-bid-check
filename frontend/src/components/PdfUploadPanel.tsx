@@ -3,6 +3,7 @@ import {
   AlertCircle,
   FileText,
   Loader2,
+  RotateCcw,
   Sparkles,
   UploadCloud,
   X,
@@ -14,15 +15,19 @@ interface PdfUploadPanelProps {
   atcFile: File | null;
   onSelectAtcFile: (file: File | null) => void;
   onAnalyze: () => void;
+  onCancel: () => void;
+  onResetAll: () => void;
+  onDismissError: () => void;
   isAnalyzing: boolean;
   elapsedSeconds: number;
   error: string | null;
   isSignedIn: boolean;
   onSignIn: () => void;
   credits: number | null;
+  hasResult: boolean;
 }
 
-const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB combined limit
+const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB combined limit (inline <=14MB, Files API <=50MB)
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -34,13 +39,13 @@ function validatePdfFile(file: File): string | null {
   const isPdf =
     file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
   if (!isPdf) {
-    return 'Only PDF files (.pdf) are supported.';
+    return `Invalid file "${file.name}". Only PDF files (.pdf) are supported.`;
   }
   if (file.size === 0) {
-    return 'The selected PDF file is empty.';
+    return `File "${file.name}" is empty (0 bytes).`;
   }
   if (file.size > MAX_FILE_SIZE_BYTES) {
-    return `File is ${formatFileSize(file.size)}. Maximum allowed PDF size is 20 MB.`;
+    return `File is ${formatFileSize(file.size)}. Maximum allowed PDF size is 50 MB.`;
   }
   return null;
 }
@@ -51,12 +56,16 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
   atcFile,
   onSelectAtcFile,
   onAnalyze,
+  onCancel,
+  onResetAll,
+  onDismissError,
   isAnalyzing,
   elapsedSeconds,
   error,
   isSignedIn,
   onSignIn,
   credits,
+  hasResult,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const atcInputRef = useRef<HTMLInputElement | null>(null);
@@ -65,6 +74,7 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
 
   const handleCandidateFile = (file: File | undefined) => {
     setValidationError(null);
+    onDismissError();
     if (!file) return;
 
     const err = validatePdfFile(file);
@@ -76,7 +86,7 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
     const combined = file.size + (atcFile?.size ?? 0);
     if (combined > MAX_FILE_SIZE_BYTES) {
       setValidationError(
-        `Combined PDF size (${formatFileSize(combined)}) exceeds the 20 MB limit.`
+        `Combined PDF size (${formatFileSize(combined)}) exceeds the 50 MB limit.`
       );
       return;
     }
@@ -86,6 +96,7 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
 
   const handleCandidateAtcFile = (file: File | undefined) => {
     setValidationError(null);
+    onDismissError();
     if (!file) {
       onSelectAtcFile(null);
       return;
@@ -100,7 +111,7 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
     const combined = (selectedFile?.size ?? 0) + file.size;
     if (combined > MAX_FILE_SIZE_BYTES) {
       setValidationError(
-        `Combined PDF size (${formatFileSize(combined)}) exceeds the 20 MB limit.`
+        `Combined PDF size (${formatFileSize(combined)}) exceeds the 50 MB limit.`
       );
       return;
     }
@@ -116,6 +127,13 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
     handleCandidateFile(e.dataTransfer.files?.[0]);
   };
 
+  const handleResetClick = () => {
+    setValidationError(null);
+    if (inputRef.current) inputRef.current.value = '';
+    if (atcInputRef.current) atcInputRef.current.value = '';
+    onResetAll();
+  };
+
   const activeError = validationError || error;
 
   return (
@@ -128,10 +146,22 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
           <div>
             <h2 className="text-sm font-semibold text-slate-900">GeM Bid Document</h2>
             <p className="text-xs text-slate-500">
-              Upload GeM Bid PDF + optional Buyer ATC PDF (20 MB max total)
+              Upload GeM Bid PDF + optional Buyer ATC PDF (50 MB max total)
             </p>
           </div>
         </div>
+
+        {!isAnalyzing && (selectedFile || atcFile || hasResult || activeError) && (
+          <button
+            type="button"
+            onClick={handleResetClick}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+            title="Clear uploaded files and results"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reset
+          </button>
+        )}
       </div>
 
       <div className="space-y-4 p-5">
@@ -178,7 +208,7 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
             <span className="underline decoration-slate-400 underline-offset-2">browse</span>
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Supports GeM Bid PDFs including ATC &amp; Buyer Specific Terms up to 20 MB
+            Supports GeM Bid PDFs including ATC &amp; Buyer Specific Terms up to 50 MB
           </p>
         </div>
 
@@ -272,35 +302,61 @@ export const PdfUploadPanel: React.FC<PdfUploadPanelProps> = ({
         )}
 
         {activeError && (
-          <div className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-900">
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-900"
+          >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-            <div className="leading-relaxed">{activeError}</div>
+            <div className="flex-1 leading-relaxed">{activeError}</div>
+            <button
+              type="button"
+              onClick={() => {
+                setValidationError(null);
+                onDismissError();
+              }}
+              className="rounded p-0.5 text-rose-500 transition hover:bg-rose-100 hover:text-rose-800"
+              aria-label="Dismiss error"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
-        <button
-          type="button"
-          disabled={!selectedFile || isAnalyzing}
-          onClick={isSignedIn ? onAnalyze : onSignIn}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
-        >
-          {isAnalyzing ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Auditing GeM Tender ({elapsedSeconds}s)...</span>
-            </>
-          ) : !isSignedIn ? (
-            <>
-              <Sparkles className="h-4 w-4" />
-              <span>Sign in with Google to Run Check</span>
-            </>
-          ) : (
-            <>
-              <Sparkles className="h-4 w-4" />
-              <span>Run Eligibility Check</span>
-            </>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!selectedFile || isAnalyzing}
+            onClick={isSignedIn ? onAnalyze : onSignIn}
+            className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+          >
+            {isAnalyzing ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Auditing GeM Tender ({elapsedSeconds}s)...</span>
+              </>
+            ) : !isSignedIn ? (
+              <>
+                <Sparkles className="h-4 w-4" />
+                <span>Sign in with Google to Run Check</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-4 w-4" />
+                <span>Run Eligibility Check</span>
+              </>
+            )}
+          </button>
+
+          {isAnalyzing && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="shrink-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700 shadow-xs transition hover:bg-slate-50 hover:text-slate-900"
+            >
+              Cancel
+            </button>
           )}
-        </button>
+        </div>
 
         {isAnalyzing && (
           <p className="text-center text-xs text-slate-500">

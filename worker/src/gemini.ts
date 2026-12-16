@@ -195,36 +195,28 @@ export interface GeminiGenerateResponse {
   };
 }
 
+export type GeminiDocumentPart =
+  | { inlineData: { mimeType: string; data: string } }
+  | { fileData: { mimeType: string; fileUri: string } };
+
 export function buildGeminiPayload(params: {
-  pdfBase64: string;
-  atcPdfBase64?: string;
+  pdfPart: GeminiDocumentPart;
+  atcPart?: GeminiDocumentPart;
   profile: CompanyProfile;
 }): Record<string, unknown> {
-  const { pdfBase64, atcPdfBase64, profile } = params;
+  const { pdfPart, atcPart, profile } = params;
 
-  const userParts: Array<
-    { text: string } | { inlineData: { mimeType: string; data: string } }
-  > = [
+  const userParts: Array<{ text: string } | GeminiDocumentPart> = [
     { text: 'DOCUMENT 1: Main GeM Bid PDF' },
-    {
-      inlineData: {
-        mimeType: 'application/pdf',
-        data: pdfBase64,
-      },
-    },
+    pdfPart,
   ];
 
-  if (atcPdfBase64) {
+  if (atcPart) {
     userParts.push(
       {
         text: 'DOCUMENT 2: Separate Buyer Added ATC PDF (overrides standard terms where applicable)',
       },
-      {
-        inlineData: {
-          mimeType: 'application/pdf',
-          data: atcPdfBase64,
-        },
-      }
+      atcPart
     );
   }
 

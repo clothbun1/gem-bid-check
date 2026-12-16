@@ -23,25 +23,33 @@ export class ApiError extends Error {
 }
 
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
-  const contentType = response.headers.get('Content-Type') || '';
-  if (!contentType.includes('application/json')) {
-    const text = await response.text();
-    throw new ApiError(
-      response.ok
-        ? 'Unexpected non-JSON response from server.'
-        : `Request failed (HTTP ${response.status}): ${text.slice(0, 200)}`,
-      response.status
-    );
-  }
+  const rawText = await response.text();
+  let data: (T & { error?: string; code?: string }) | null = null;
 
-  const data = (await response.json()) as T & { error?: string; code?: string };
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText) as T & { error?: string; code?: string };
+    } catch {
+      const preview = rawText.replace(/\s+/g, ' ').trim().slice(0, 140);
+      throw new ApiError(
+        response.ok
+          ? 'Server returned malformed JSON.'
+          : `Request failed (HTTP ${response.status}): ${preview || 'Non-JSON error response.'}`,
+        response.status
+      );
+    }
+  }
 
   if (!response.ok) {
     throw new ApiError(
-      data.error || `Request failed with HTTP ${response.status}.`,
+      data?.error || `Request failed with HTTP ${response.status}.`,
       response.status,
-      data.code
+      data?.code
     );
+  }
+
+  if (!data) {
+    throw new ApiError('Server returned an empty JSON response.', response.status);
   }
 
   return data;
@@ -62,7 +70,8 @@ export async function analyzeTenderPdf(
   file: File,
   profile: CompanyProfile,
   idToken: string,
-  atcFile?: File | null
+  atcFile?: File | null,
+  signal?: AbortSignal
 ): Promise<AnalysisResult> {
   const formData = new FormData();
   formData.append('pdf', file);
@@ -71,12 +80,14 @@ export async function analyzeTenderPdf(
   }
   formData.append('profile', JSON.stringify(profile));
 
+  // Do NOT set Content-Type manually; the browser sets multipart/form-data boundary.
   const response = await fetch(`${API_BASE_URL}/api/analyze`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${idToken}`,
     },
     body: formData,
+    signal,
   });
 
   return parseJsonOrThrow<AnalysisResult>(response);

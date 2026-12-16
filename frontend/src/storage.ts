@@ -29,11 +29,15 @@ export function loadCompanyProfile(): CompanyProfile {
     return {
       entityType: validEntity,
       averageTurnoverLakhs:
-        typeof parsed.averageTurnoverLakhs === 'number' && parsed.averageTurnoverLakhs >= 0
+        typeof parsed.averageTurnoverLakhs === 'number' &&
+        Number.isFinite(parsed.averageTurnoverLakhs) &&
+        parsed.averageTurnoverLakhs >= 0
           ? parsed.averageTurnoverLakhs
           : DEFAULT_COMPANY_PROFILE.averageTurnoverLakhs,
       pastExperienceYears:
-        typeof parsed.pastExperienceYears === 'number' && parsed.pastExperienceYears >= 0
+        typeof parsed.pastExperienceYears === 'number' &&
+        Number.isFinite(parsed.pastExperienceYears) &&
+        parsed.pastExperienceYears >= 0
           ? parsed.pastExperienceYears
           : DEFAULT_COMPANY_PROFILE.pastExperienceYears,
       udyamMseRegistered:

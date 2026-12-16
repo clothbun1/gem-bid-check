@@ -1,7 +1,7 @@
 import {
   GEMINI_API_BASE,
   buildGeminiPayload,
-  parseGeminiAnalysisResponse,
+  type GeminiDocumentPart,
   type GeminiGenerateResponse,
 } from './gemini';
 import type { AnalysisResult, CompanyProfile, EntityType } from './types';
@@ -82,7 +82,11 @@ interface FirebaseJwtPayload {
   auth_time?: number;
 }
 
-const MAX_PDF_BYTES = 20 * 1024 * 1024; // 20 MB
+const MAX_INLINE_BYTES = 14 * 1024 * 1024; // 14 MB (stays under Gemini 20 MB inline limit after Base64)
+const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB (via Gemini Files API)
+const GEMINI_UPLOAD_URL = 'https://generativelanguage.googleapis.com/upload/v1beta/files';
+const GEMINI_FILES_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_TIMEOUT_MS = 90_000;
 const VALID_ENTITY_TYPES: ReadonlySet<EntityType> = new Set([
   'Manufacturer',
   'Service Provider',
@@ -449,9 +453,155 @@ async function parseGeminiErrorMessage(response: Response): Promise<string> {
   }
 }
 
+function mapGeminiHttpError(status: number, fallbackMessage?: string): HttpRequestError {
+  if (status === 400) {
+    return new HttpRequestError(
+      'PDF could not be read (it may be encrypted, corrupted, or exceed 1,000 pages).',
+      400
+    );
+  }
+  if (status === 401 || status === 403) {
+    return new HttpRequestError('Invalid or restricted Gemini API key.', 502);
+  }
+  if (status === 429) {
+    return new HttpRequestError(
+      'Rate limit reached. Please wait 30 seconds and try again.',
+      429
+    );
+  }
+  if (status === 500 || status === 503) {
+    return new HttpRequestError('Gemini service is temporarily busy. Please retry.', 503);
+  }
+  return new HttpRequestError(
+    fallbackMessage || `Gemini API returned HTTP ${status}.`,
+    status >= 400 && status < 500 ? status : 502
+  );
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = GEMINI_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new HttpRequestError(
+        'Gemini API request timed out after 90 seconds. Please retry.',
+        504
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+interface GeminiUploadedFileResponse {
+  file?: {
+    name?: string;
+    uri?: string;
+    state?: string;
+  };
+  error?: {
+    message?: string;
+  };
+}
+
+async function uploadPdfToGeminiFilesApi(
+  env: Env,
+  fileBlob: UploadedBlob,
+  fallbackName: string
+): Promise<{ fileUri: string; fileName: string }> {
+  const displayName = fileBlob.name || fallbackName;
+  const startRes = await fetchWithTimeout(GEMINI_UPLOAD_URL, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': env.GEMINI_API_KEY,
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(fileBlob.size),
+      'X-Goog-Upload-Header-Content-Type': 'application/pdf',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ file: { display_name: displayName } }),
+  });
+
+  if (!startRes.ok) {
+    const errMsg = await parseGeminiErrorMessage(startRes);
+    throw mapGeminiHttpError(startRes.status, errMsg);
+  }
+
+  const uploadUrl = startRes.headers.get('x-goog-upload-url');
+  if (!uploadUrl) {
+    throw new HttpRequestError('Gemini Files API did not return an upload URL.', 502);
+  }
+
+  const rawBuffer = await fileBlob.arrayBuffer();
+  const finalizeRes = await fetchWithTimeout(uploadUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Length': String(fileBlob.size),
+      'X-Goog-Upload-Offset': '0',
+      'X-Goog-Upload-Command': 'upload, finalize',
+    },
+    body: rawBuffer,
+  });
+
+  if (!finalizeRes.ok) {
+    const errMsg = await parseGeminiErrorMessage(finalizeRes);
+    throw mapGeminiHttpError(finalizeRes.status, errMsg);
+  }
+
+  const uploaded = (await finalizeRes.json()) as GeminiUploadedFileResponse;
+  const fileUri = uploaded.file?.uri;
+  const fileName = uploaded.file?.name;
+  let state = uploaded.file?.state;
+
+  if (!fileUri || !fileName) {
+    throw new HttpRequestError('Gemini Files API returned incomplete file metadata.', 502);
+  }
+
+  // Poll briefly if Gemini is still processing the uploaded PDF.
+  for (let poll = 0; poll < 10 && state === 'PROCESSING'; poll++) {
+    await sleep(500);
+    const statusRes = await fetchWithTimeout(`${GEMINI_FILES_BASE}/${fileName}`, {
+      method: 'GET',
+      headers: { 'x-goog-api-key': env.GEMINI_API_KEY },
+    });
+    if (statusRes.ok) {
+      const statusData = (await statusRes.json()) as { state?: string; file?: { state?: string } };
+      state = statusData.state ?? statusData.file?.state;
+    }
+  }
+
+  if (state === 'FAILED') {
+    throw new HttpRequestError(
+      'PDF could not be read (it may be encrypted, corrupted, or exceed 1,000 pages).',
+      400
+    );
+  }
+
+  return { fileUri, fileName };
+}
+
+async function deleteGeminiFile(env: Env, fileName: string): Promise<void> {
+  try {
+    await fetch(`${GEMINI_FILES_BASE}/${fileName}`, {
+      method: 'DELETE',
+      headers: { 'x-goog-api-key': env.GEMINI_API_KEY },
+    });
+  } catch {
+    // Best-effort cleanup; Gemini auto-expires Files API objects after 48h.
+  }
+}
+
 async function readGeminiSseStream(response: Response): Promise<AnalysisResult> {
   if (!response.body) {
-    throw new Error('Gemini API returned an empty response stream.');
+    throw new HttpRequestError('Gemini API returned an empty response stream.', 502);
   }
 
   const reader = response.body.getReader();
@@ -475,7 +625,7 @@ async function readGeminiSseStream(response: Response): Promise<AnalysisResult> 
     }
 
     if (chunk.error?.message) {
-      throw new Error(chunk.error.message);
+      throw mapGeminiHttpError(chunk.error.code ?? 502, chunk.error.message);
     }
 
     const candidate = chunk.candidates?.[0];
@@ -483,9 +633,10 @@ async function readGeminiSseStream(response: Response): Promise<AnalysisResult> 
       lastFinishReason = candidate.finishReason;
     }
 
-    const text = candidate?.content?.parts?.[0]?.text;
-    if (typeof text === 'string') {
-      fullText += text;
+    for (const part of candidate?.content?.parts ?? []) {
+      if (typeof part.text === 'string') {
+        fullText += part.text;
+      }
     }
   };
 
@@ -509,15 +660,33 @@ async function readGeminiSseStream(response: Response): Promise<AnalysisResult> 
     }
   }
 
+  if (
+    lastFinishReason === 'SAFETY' ||
+    lastFinishReason === 'RECITATION' ||
+    lastFinishReason === 'PROHIBITED_CONTENT'
+  ) {
+    throw new HttpRequestError(
+      `Gemini blocked the response (${lastFinishReason}).`,
+      502
+    );
+  }
+
+  if (lastFinishReason === 'MAX_TOKENS') {
+    throw new HttpRequestError(
+      'Analysis output exceeded the maximum token limit (MAX_TOKENS). Please try a shorter PDF or upload the ATC separately.',
+      502
+    );
+  }
+
   if (!fullText.trim()) {
     const reason = lastFinishReason ? ` (finishReason: ${lastFinishReason})` : '';
-    throw new Error(`Gemini API returned an empty response${reason}.`);
+    throw new HttpRequestError(`Gemini API returned an empty response${reason}.`, 502);
   }
 
   try {
     return JSON.parse(fullText) as AnalysisResult;
   } catch {
-    throw new Error('Gemini API returned invalid JSON output.');
+    throw new HttpRequestError('Gemini API returned invalid JSON output.', 502);
   }
 }
 
@@ -527,12 +696,13 @@ async function callGeminiWithFallback(
 ): Promise<AnalysisResult> {
   const models = buildModelChain(env);
   const serializedPayload = JSON.stringify(geminiPayload);
+  let lastRetryableStatus = 503;
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
     const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
 
-    const response = await fetch(endpoint, {
+    const response = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -545,24 +715,20 @@ async function callGeminiWithFallback(
       return await readGeminiSseStream(response);
     }
 
-    if (response.status === 503 || response.status === 429) {
+    if (response.status === 503 || response.status === 500 || response.status === 429) {
+      lastRetryableStatus = response.status;
       if (i < models.length - 1) {
         await sleep(FALLBACK_DELAY_MS);
       }
       continue;
     }
 
-    // Non-503/429 error: fail immediately without trying further fallback models.
+    // Non-retryable error (e.g., 400, 401, 403): map and fail immediately.
     const errMsg = await parseGeminiErrorMessage(response);
-    const clientStatus =
-      response.status >= 400 && response.status < 500 ? response.status : 502;
-    throw new HttpRequestError(errMsg, clientStatus);
+    throw mapGeminiHttpError(response.status, errMsg);
   }
 
-  throw new HttpRequestError(
-    'AI service is temporarily experiencing high demand. Please try again in a minute.',
-    503
-  );
+  throw mapGeminiHttpError(lastRetryableStatus);
 }
 
 function isUploadedBlob(entry: unknown): entry is UploadedBlob {
@@ -580,9 +746,22 @@ function isPdfBlob(file: UploadedBlob): boolean {
   );
 }
 
-async function extractAnalyzeInput(
-  request: Request
-): Promise<{ pdfBase64: string; atcPdfBase64?: string; profile: CompanyProfile }> {
+type AnalyzeInput =
+  | {
+      kind: 'multipart';
+      pdfBlob: UploadedBlob;
+      atcBlob?: UploadedBlob;
+      totalBytes: number;
+      profile: CompanyProfile;
+    }
+  | {
+      kind: 'json';
+      pdfBase64: string;
+      atcPdfBase64?: string;
+      profile: CompanyProfile;
+    };
+
+async function extractAnalyzeInput(request: Request): Promise<AnalyzeInput> {
   const contentType = request.headers.get('Content-Type') || '';
 
   if (contentType.includes('multipart/form-data')) {
@@ -602,19 +781,25 @@ async function extractAnalyzeInput(
       throw new HttpRequestError('Main bid file must be a PDF.', 400);
     }
 
-    let hasAtcPdf = false;
+    let atcBlob: UploadedBlob | undefined;
     let totalBytes = pdfEntry.size;
 
-    if (isUploadedBlob(atcEntry) && atcEntry.size > 0) {
+    if (isUploadedBlob(atcEntry)) {
+      if (atcEntry.size === 0) {
+        throw new HttpRequestError('Uploaded Buyer ATC PDF file is empty.', 400);
+      }
       if (!isPdfBlob(atcEntry)) {
         throw new HttpRequestError('Buyer ATC file must be a PDF.', 400);
       }
-      hasAtcPdf = true;
+      atcBlob = atcEntry;
       totalBytes += atcEntry.size;
     }
 
     if (totalBytes > MAX_PDF_BYTES) {
-      throw new HttpRequestError('Combined PDF size exceeds the 20MB inline limit.', 413);
+      throw new HttpRequestError(
+        'Combined PDF size exceeds the 50 MB maximum limit.',
+        413
+      );
     }
 
     if (typeof profileRaw !== 'string' || !profileRaw.trim()) {
@@ -629,13 +814,7 @@ async function extractAnalyzeInput(
     }
 
     const profile = validateProfile(parsedProfile);
-    const pdfBase64 = arrayBufferToBase64(await pdfEntry.arrayBuffer());
-    const atcPdfBase64 =
-      hasAtcPdf && isUploadedBlob(atcEntry)
-        ? arrayBufferToBase64(await atcEntry.arrayBuffer())
-        : undefined;
-
-    return { pdfBase64, atcPdfBase64, profile };
+    return { kind: 'multipart', pdfBlob: pdfEntry, atcBlob, totalBytes, profile };
   }
 
   if (contentType.includes('application/json')) {
@@ -658,18 +837,84 @@ async function extractAnalyzeInput(
       estimatedBytes += Math.floor((cleanedAtcBase64.length * 3) / 4);
     }
 
-    if (estimatedBytes > MAX_PDF_BYTES) {
-      throw new HttpRequestError('Combined PDF size exceeds the 20MB inline limit.', 413);
+    if (estimatedBytes > MAX_INLINE_BYTES) {
+      throw new HttpRequestError(
+        'Base64 JSON payload exceeds 14 MB limit. Use multipart/form-data for larger PDFs (up to 50 MB).',
+        413
+      );
     }
 
     const profile = validateProfile(body.profile);
-    return { pdfBase64: cleanedBase64, atcPdfBase64: cleanedAtcBase64, profile };
+    return {
+      kind: 'json',
+      pdfBase64: cleanedBase64,
+      atcPdfBase64: cleanedAtcBase64,
+      profile,
+    };
   }
 
   throw new HttpRequestError(
     'Unsupported Content-Type. Use multipart/form-data or application/json.',
     400
   );
+}
+
+async function prepareGeminiDocumentParts(
+  env: Env,
+  input: AnalyzeInput
+): Promise<{
+  pdfPart: GeminiDocumentPart;
+  atcPart?: GeminiDocumentPart;
+  uploadedFileNames: string[];
+}> {
+  if (input.kind === 'json') {
+    return {
+      pdfPart: { inlineData: { mimeType: 'application/pdf', data: input.pdfBase64 } },
+      atcPart: input.atcPdfBase64
+        ? { inlineData: { mimeType: 'application/pdf', data: input.atcPdfBase64 } }
+        : undefined,
+      uploadedFileNames: [],
+    };
+  }
+
+  // <= 14 MB: inline Base64 stays under Gemini's 20 MB inline limit.
+  if (input.totalBytes <= MAX_INLINE_BYTES) {
+    const pdfBase64 = arrayBufferToBase64(await input.pdfBlob.arrayBuffer());
+    const atcBase64 = input.atcBlob
+      ? arrayBufferToBase64(await input.atcBlob.arrayBuffer())
+      : undefined;
+
+    return {
+      pdfPart: { inlineData: { mimeType: 'application/pdf', data: pdfBase64 } },
+      atcPart: atcBase64
+        ? { inlineData: { mimeType: 'application/pdf', data: atcBase64 } }
+        : undefined,
+      uploadedFileNames: [],
+    };
+  }
+
+  // > 14 MB (up to 50 MB): upload raw PDF binary via Gemini Files API.
+  const uploadedFileNames: string[] = [];
+  try {
+    const mainUploaded = await uploadPdfToGeminiFilesApi(env, input.pdfBlob, 'gem-bid.pdf');
+    uploadedFileNames.push(mainUploaded.fileName);
+
+    let atcPart: GeminiDocumentPart | undefined;
+    if (input.atcBlob) {
+      const atcUploaded = await uploadPdfToGeminiFilesApi(env, input.atcBlob, 'buyer-atc.pdf');
+      uploadedFileNames.push(atcUploaded.fileName);
+      atcPart = { fileData: { mimeType: 'application/pdf', fileUri: atcUploaded.fileUri } };
+    }
+
+    return {
+      pdfPart: { fileData: { mimeType: 'application/pdf', fileUri: mainUploaded.fileUri } },
+      atcPart,
+      uploadedFileNames,
+    };
+  } catch (err) {
+    await Promise.all(uploadedFileNames.map((name) => deleteGeminiFile(env, name)));
+    throw err;
+  }
 }
 
 export default {
@@ -691,6 +936,22 @@ export default {
         200,
         headers
       );
+    }
+
+    if (url.pathname === '/api/health') {
+      if (request.method !== 'GET') {
+        return jsonResponse({ error: 'Method Not Allowed. Use GET /api/health.' }, 405, headers);
+      }
+      const model = env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+      const hasApiKey = Boolean(env.GEMINI_API_KEY?.trim());
+      if (!hasApiKey) {
+        return jsonResponse(
+          { ok: false, model, error: 'GEMINI_API_KEY is not configured.' },
+          500,
+          headers
+        );
+      }
+      return jsonResponse({ ok: true, model }, 200, headers);
     }
 
     if (url.pathname === '/api/me') {
@@ -1031,7 +1292,7 @@ export default {
     }
 
     // 2. Parse & validate uploaded PDF(s) and Company Profile.
-    let input: { pdfBase64: string; atcPdfBase64?: string; profile: CompanyProfile };
+    let input: AnalyzeInput;
     try {
       input = await extractAnalyzeInput(request);
     } catch (err) {
@@ -1040,11 +1301,15 @@ export default {
       return jsonResponse({ error: message }, status, headers);
     }
 
-    // 3. Call Gemini, then deduct 1 credit and log audit ONLY after valid analysis.
+    // 3. Prepare inline/Files-API document parts, call Gemini, then deduct 1 credit and log audit ONLY after valid analysis.
+    let uploadedFileNames: string[] = [];
     try {
+      const docs = await prepareGeminiDocumentParts(env, input);
+      uploadedFileNames = docs.uploadedFileNames;
+
       const geminiPayload = buildGeminiPayload({
-        pdfBase64: input.pdfBase64,
-        atcPdfBase64: input.atcPdfBase64,
+        pdfPart: docs.pdfPart,
+        atcPart: docs.atcPart,
         profile: input.profile,
       });
       const analysis = await callGeminiWithFallback(env, geminiPayload);
@@ -1083,6 +1348,10 @@ export default {
       const status = err instanceof HttpRequestError ? err.status : 502;
       const message = err instanceof Error ? err.message : 'Failed to analyze GeM tender PDF.';
       return jsonResponse({ error: message }, status, headers);
+    } finally {
+      if (uploadedFileNames.length > 0) {
+        await Promise.all(uploadedFileNames.map((name) => deleteGeminiFile(env, name)));
+      }
     }
   },
 };

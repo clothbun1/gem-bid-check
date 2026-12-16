@@ -129,29 +129,46 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
 }) => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | CheckStatus>('ALL');
 
+  const eligibilityChecks = result.eligibility_checks ?? [];
+  const mandatoryDocuments = result.mandatory_documents ?? [];
+  const atcRedFlags = result.atc_red_flags ?? [];
+  const bidSummary = result.bid_summary ?? {
+    bid_number: 'N/A',
+    bid_end_date_time: 'N/A',
+    emd_amount_inr: 'N/A',
+    mse_exemption_allowed: false,
+    startup_exemption_allowed: false,
+  };
+  const emdAnalysis = result.emd_exemption_analysis ?? {
+    emd_required: false,
+    qualifies_for_exemption: false,
+    reason: 'N/A',
+    action_required: '',
+  };
+
   const verdict = VERDICT_CONFIG[result.overall_verdict] ?? VERDICT_CONFIG.NEEDS_REVIEW;
   const VerdictIcon = verdict.icon;
 
   const counts = useMemo(() => {
-    const summary = { ALL: result.eligibility_checks.length, PASS: 0, FAIL: 0, WARNING: 0 };
-    for (const check of result.eligibility_checks) {
+    const summary = { ALL: eligibilityChecks.length, PASS: 0, FAIL: 0, WARNING: 0 };
+    for (const check of eligibilityChecks) {
       if (check.status === 'PASS') summary.PASS += 1;
       else if (check.status === 'FAIL') summary.FAIL += 1;
       else summary.WARNING += 1;
     }
     return summary;
-  }, [result.eligibility_checks]);
+  }, [eligibilityChecks]);
 
   const filteredChecks = useMemo(() => {
-    if (statusFilter === 'ALL') return result.eligibility_checks;
-    return result.eligibility_checks.filter((c) => c.status === statusFilter);
-  }, [result.eligibility_checks, statusFilter]);
+    if (statusFilter === 'ALL') return eligibilityChecks;
+    return eligibilityChecks.filter((c) => c.status === statusFilter);
+  }, [eligibilityChecks, statusFilter]);
 
   const completedDocsCount = useMemo(() => {
-    return result.mandatory_documents.filter((_, idx) => Boolean(checkedDocs[idx])).length;
-  }, [result.mandatory_documents, checkedDocs]);
+    return mandatoryDocuments.filter((_, idx) => Boolean(checkedDocs[idx])).length;
+  }, [mandatoryDocuments, checkedDocs]);
 
-  const totalDocs = result.mandatory_documents.length;
+  const totalDocs = mandatoryDocuments.length;
 
   return (
     <div className="space-y-5">
@@ -219,11 +236,11 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
             </div>
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                {result.bid_summary.bid_number || 'GeM Bid Analysis'}
+                {bidSummary.bid_number || 'N/A'}
               </h2>
-              {result.bid_summary.item_category && (
+              {bidSummary.item_category && (
                 <p className="mt-0.5 text-xs font-medium text-slate-600">
-                  {result.bid_summary.item_category}
+                  {bidSummary.item_category}
                 </p>
               )}
               <p className="mt-1 text-xs leading-relaxed text-slate-700">
@@ -248,7 +265,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               Department &amp; Ministry
             </p>
             <p className="mt-1 text-sm font-medium text-slate-900">
-              {result.bid_summary.department_and_ministry || 'Not specified'}
+              {bidSummary.department_and_ministry || 'N/A'}
             </p>
           </div>
           <div className="p-4">
@@ -257,7 +274,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               Estimated Value
             </p>
             <p className="mt-1 text-sm font-semibold text-slate-900 tabular-nums">
-              {result.bid_summary.estimated_bid_value_inr || 'Not disclosed'}
+              {bidSummary.estimated_bid_value_inr || 'N/A'}
             </p>
           </div>
           <div className="p-4">
@@ -266,7 +283,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               Bid End Date / Time
             </p>
             <p className="mt-1 text-sm font-semibold text-slate-900 tabular-nums">
-              {result.bid_summary.bid_end_date_time || 'Not specified'}
+              {bidSummary.bid_end_date_time || 'N/A'}
             </p>
           </div>
           <div className="p-4">
@@ -274,10 +291,8 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               EMD / ePBG
             </p>
             <p className="mt-1 text-sm font-semibold text-slate-900 tabular-nums">
-              {result.bid_summary.emd_amount_inr || 'Not specified'}
-              {result.bid_summary.epbg_percentage
-                ? ` · ePBG ${result.bid_summary.epbg_percentage}`
-                : ''}
+              {bidSummary.emd_amount_inr || 'N/A'}
+              {bidSummary.epbg_percentage ? ` · ePBG ${bidSummary.epbg_percentage}` : ''}
             </p>
           </div>
         </div>
@@ -285,15 +300,15 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
         <div className="flex flex-wrap items-center gap-2 rounded-b-xl border-t border-black/5 bg-white/70 px-4 py-2.5">
           <PolicyPill
             label="MSE Exemption"
-            allowed={result.bid_summary.mse_exemption_allowed}
+            allowed={bidSummary.mse_exemption_allowed}
           />
           <PolicyPill
             label="Startup Exemption"
-            allowed={result.bid_summary.startup_exemption_allowed}
+            allowed={bidSummary.startup_exemption_allowed}
           />
           <PolicyPill
             label="MII Preference"
-            allowed={result.bid_summary.mii_preference_applicable}
+            allowed={bidSummary.mii_preference_applicable}
           />
         </div>
       </section>
@@ -301,8 +316,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
       {/* 2. EMD Exemption Analysis */}
       <section
         className={`print-avoid-break rounded-xl border p-4 shadow-xs print-shadow-none ${
-          result.emd_exemption_analysis.qualifies_for_exemption ||
-          !result.emd_exemption_analysis.emd_required
+          emdAnalysis.qualifies_for_exemption || !emdAnalysis.emd_required
             ? 'border-emerald-200 bg-emerald-50/50'
             : 'border-slate-200 bg-white'
         }`}
@@ -310,19 +324,19 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-semibold text-slate-900">EMD Exemption Analysis</span>
-            {!result.emd_exemption_analysis.emd_required ? (
+            {!emdAnalysis.emd_required ? (
               <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
                 No EMD Required
               </span>
             ) : (
               <span
                 className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  result.emd_exemption_analysis.qualifies_for_exemption
+                  emdAnalysis.qualifies_for_exemption
                     ? 'bg-emerald-100 text-emerald-800'
                     : 'bg-rose-100 text-rose-800'
                 }`}
               >
-                {result.emd_exemption_analysis.qualifies_for_exemption
+                {emdAnalysis.qualifies_for_exemption
                   ? 'Exempt / Eligible'
                   : 'Not Exempt (EMD Required)'}
               </span>
@@ -333,12 +347,12 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
           </span>
         </div>
         <p className="mt-2 text-sm leading-relaxed text-slate-700">
-          {result.emd_exemption_analysis.reason}
+          {emdAnalysis.reason || 'N/A'}
         </p>
-        {result.emd_exemption_analysis.action_required && (
+        {emdAnalysis.action_required && (
           <p className="mt-2 rounded-md border border-slate-200/80 bg-white/80 px-3 py-2 text-xs text-slate-700">
             <span className="font-semibold text-slate-900">Action Required: </span>
-            {result.emd_exemption_analysis.action_required}
+            {emdAnalysis.action_required}
           </p>
         )}
       </section>
@@ -452,7 +466,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
             </div>
           ) : (
             <ul className="divide-y divide-slate-100">
-              {result.mandatory_documents.map((doc, idx) => {
+              {mandatoryDocuments.map((doc, idx) => {
                 const isChecked = Boolean(checkedDocs[idx]);
                 return (
                   <li key={`${doc.document_name}-${idx}`}>
@@ -500,18 +514,18 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               <h3 className="text-sm font-semibold text-slate-900">ATC Red Flags</h3>
             </div>
             <span className="rounded-full bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 tabular-nums">
-              {result.atc_red_flags.length} flagged
+              {atcRedFlags.length} flagged
             </span>
           </div>
 
-          {result.atc_red_flags.length === 0 ? (
+          {atcRedFlags.length === 0 ? (
             <div className="flex items-center gap-2.5 p-5 text-sm text-emerald-800">
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
               <span>No unusual or high-risk ATC clauses detected in this tender.</span>
             </div>
           ) : (
             <ul className="divide-y divide-slate-100">
-              {result.atc_red_flags.map((flag, idx) => {
+              {atcRedFlags.map((flag, idx) => {
                 const isHigh = flag.risk_level === 'HIGH';
                 return (
                   <li

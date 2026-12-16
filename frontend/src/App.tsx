@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   CheckCircle2,
@@ -72,6 +72,7 @@ export const App: React.FC = () => {
   const [showBuyCreditsModal, setShowBuyCreditsModal] = useState(false);
   const [modalDepletedReason, setModalDepletedReason] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!auth) {
@@ -162,6 +163,22 @@ export const App: React.FC = () => {
     setShowBuyCreditsModal(true);
   };
 
+  const handleCancelAnalyze = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  };
+
+  const handleResetAll = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setSelectedFile(null);
+    setAtcFile(null);
+    setResult(null);
+    setTrimInfo(null);
+    setError(null);
+    setCheckedDocs({});
+  };
+
   const handleAnalyze = async () => {
     if (!firebaseUser) {
       setError('Please sign in with Google before running an eligibility check.');
@@ -169,18 +186,40 @@ export const App: React.FC = () => {
     }
     if (!selectedFile || isAnalyzing) return;
 
+    if (
+      !Number.isFinite(profile.averageTurnoverLakhs) ||
+      profile.averageTurnoverLakhs < 0 ||
+      !Number.isFinite(profile.pastExperienceYears) ||
+      profile.pastExperienceYears < 0
+    ) {
+      setError(
+        'Please enter valid non-negative numbers for Average Annual Turnover and Past Experience.'
+      );
+      return;
+    }
+
     if (credits !== null && credits <= 0) {
       openBuyCredits(true);
       return;
     }
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setError(null);
     setIsAnalyzing(true);
 
     try {
       const trimmedResult = await trimGemPdf(selectedFile);
+      if (controller.signal.aborted) return;
+
       const idToken = await firebaseUser.getIdToken();
-      const analysis = await analyzeTenderPdf(trimmedResult.file, profile, idToken, atcFile);
+      const analysis = await analyzeTenderPdf(
+        trimmedResult.file,
+        profile,
+        idToken,
+        atcFile,
+        controller.signal
+      );
       setResult(analysis);
       setTrimInfo({
         wasTrimmed: trimmedResult.wasTrimmed,
@@ -193,6 +232,10 @@ export const App: React.FC = () => {
       const key = getChecklistKey(analysis, selectedFile);
       setCheckedDocs(loadChecklistState(key));
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        setError('Analysis cancelled.');
+        return;
+      }
       if (
         err instanceof ApiError &&
         (err.status === 402 || err.code === 'INSUFFICIENT_CREDITS')
@@ -205,6 +248,7 @@ export const App: React.FC = () => {
         err instanceof Error ? err.message : 'Unable to analyze the tender PDF.';
       setError(message);
     } finally {
+      abortControllerRef.current = null;
       setIsAnalyzing(false);
     }
   };
@@ -362,12 +406,16 @@ export const App: React.FC = () => {
               atcFile={atcFile}
               onSelectAtcFile={setAtcFile}
               onAnalyze={handleAnalyze}
+              onCancel={handleCancelAnalyze}
+              onResetAll={handleResetAll}
+              onDismissError={() => setError(null)}
               isAnalyzing={isAnalyzing}
               elapsedSeconds={elapsedSeconds}
               error={error}
               isSignedIn={Boolean(firebaseUser)}
               onSignIn={handleSignIn}
               credits={credits}
+              hasResult={Boolean(result)}
             />
             <CompanyProfileForm
               profile={profile}
